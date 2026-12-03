@@ -1,6 +1,35 @@
 from functools import lru_cache
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# libpq query parameters asyncpg does not understand. `sslmode` is translated
+# to asyncpg's `ssl`; the rest are dropped rather than passed through, because
+# asyncpg rejects unknown connect() keywords.
+_LIBPQ_ONLY_PARAMS = {"channel_binding"}
+
+
+def to_asyncpg_url(url: str) -> str:
+    """Normalize a libpq-style Postgres URL into the SQLAlchemy asyncpg form.
+
+    Hosted providers (Neon via the Vercel Marketplace) hand out
+    `postgresql://...?sslmode=require&channel_binding=require`. The async engine
+    needs the `postgresql+asyncpg` driver and asyncpg's own `ssl` parameter.
+    """
+    parts = urlsplit(url)
+    scheme = parts.scheme
+    if scheme in ("postgres", "postgresql"):
+        scheme = "postgresql+asyncpg"
+
+    query = []
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        if key == "sslmode":
+            query.append(("ssl", value))
+        elif key not in _LIBPQ_ONLY_PARAMS:
+            query.append((key, value))
+
+    return urlunsplit((scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
 class Settings(BaseSettings):
@@ -8,7 +37,18 @@ class Settings(BaseSettings):
         env_prefix="AGENTCY_", env_file=".env", extra="ignore"
     )
 
-    database_url: str = "postgresql+asyncpg://agentcy:agentcy@localhost:5432/agentcy"
+    # AGENTCY_DATABASE_URL wins when set. On Vercel the Neon integration
+    # provides DATABASE_URL_UNPOOLED: the direct (non-PgBouncer) endpoint, since
+    # asyncpg's prepared-statement cache breaks under transaction pooling.
+    database_url: str = Field(
+        default="postgresql+asyncpg://agentcy:agentcy@localhost:5432/agentcy",
+        validation_alias=AliasChoices("AGENTCY_DATABASE_URL", "DATABASE_URL_UNPOOLED"),
+    )
+
+    @field_validator("database_url")
+    @classmethod
+    def _asyncpg_url(cls, v: str) -> str:
+        return to_asyncpg_url(v)
     db_pool_size: int = 10
     db_max_overflow: int = 5
 
